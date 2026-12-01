@@ -2,4 +2,4 @@
 "@expo/metro-config": patch
 ---
 
-Preserve authored import side effects, quoted module names, unbound imported calls, CommonJS metadata, and dependency behavior in native Metro modules.
+Fix quoted module names, imported calls, helper name collisions, and unwrapped dependencies in Noxcturnal.

@@ -64,7 +64,7 @@ class ObserveModule : Module() {
       OnCreate {
         // Deletes what a build with consent stored. Module start is late enough, because nothing is
         // sent without consent.
-        if (!ObserveConsent.isGranted) {
+        if (ObserveConsent.isDenied) {
           context.deleteDatabase(LEGACY_DATABASE_NAME)
           ObservePreferences.deleteStoredSettings(context)
         }

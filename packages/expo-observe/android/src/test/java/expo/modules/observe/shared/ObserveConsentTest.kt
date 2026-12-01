@@ -2,11 +2,14 @@ package expo.modules.observe.shared
 
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import androidx.core.os.bundleOf
 import androidx.test.core.app.ApplicationProvider
 import android.app.ActivityManager
+import android.app.Application
 import android.app.ApplicationExitInfo
+import expo.modules.observe.AppMetricsApplicationLifecycleListeners
 import expo.modules.observe.shared.crashreporting.CrashFileFormat
 import expo.modules.observe.shared.crashreporting.CrashFileReader
 import expo.modules.observe.shared.crashreporting.CrashFileWriter
@@ -16,12 +19,14 @@ import expo.modules.observe.shared.crashreporting.ExitRecord
 import expo.modules.observe.shared.crashreporting.JvmCrashHandler
 import expo.modules.observe.shared.crashreporting.PreferencesLastProcessedExitStore
 import expo.modules.observe.shared.jserrors.PendingErrorStore
+import expo.modules.observe.shared.storage.MetricsDatabase
 import expo.modules.observe.shared.utils.TimeUtils
 import kotlinx.coroutines.test.runTest
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.unmockkAll
+import io.mockk.verify
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -42,6 +47,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowActivityManager
 
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE, sdk = [28])
@@ -168,14 +174,15 @@ class ObserveConsentTest {
   }
 
   @Test
+  @Config(manifest = Config.NONE, sdk = [30])
   fun `after a deferred grant, the next launch reports only crashes from after the launch`() = runTest {
     ObserveConsent.load(context)
     ObserveConsent.update(context, granted = false)
     ObserveConsent.update(context, granted = true)
-    val inactiveProcessCrash = crashRecord(System.currentTimeMillis())
+    val inactiveProcessCrash = historicalCrash(System.currentTimeMillis() + 60_000)
 
     ObserveConsent.load(context)
-    val activeProcessCrash = crashRecord(System.currentTimeMillis() + 1_000)
+    val activeProcessCrash = crashRecord(inactiveProcessCrash.timestampMillis + 1_000)
     val reported = mutableListOf<String?>()
     CrashReportProcessor(
       crashFileReader = CrashFileReader(File(context.cacheDir, "crashes")),
@@ -221,17 +228,101 @@ class ObserveConsentTest {
   }
 
   @Test
+  @Config(manifest = Config.NONE, sdk = [30])
   fun `the first launch granted by the manifest reports only crashes from after the launch`() {
     setManifestConsent("not-granted")
     ObserveConsent.load(context)
-    val withoutConsent = crashRecord(System.currentTimeMillis() - 60_000)
+    val withoutConsent = historicalCrash(System.currentTimeMillis() + 60_000)
 
     // An app update changes the manifest value. The user never called `setConsent`.
     setManifestConsent("granted")
     ObserveConsent.load(context)
-    val afterLaunch = crashRecord(System.currentTimeMillis() + 1_000)
+    val afterLaunch = crashRecord(withoutConsent.timestampMillis + 1_000)
 
+    assertEquals(mapOf("lastProcessedExitMillis" to withoutConsent.timestampMillis.toString()), savedOnDisk())
     assertEquals(listOf(timestamp(afterLaunch)), reportedCrashTimes(listOf(withoutConsent, afterLaunch)))
+    setManifestConsent("not-granted")
+    ObserveConsent.load(context)
+    assertFalse(ObserveConsent.isGranted)
+  }
+
+  private fun historicalCrash(timestamp: Long): ExitRecord {
+    val info = ShadowActivityManager.ApplicationExitInfoBuilder.newBuilder()
+      .setProcessName(Application.getProcessName())
+      .setTimestamp(timestamp)
+      .setReason(ApplicationExitInfo.REASON_CRASH)
+      .build()
+    shadowOf(context.getSystemService(ActivityManager::class.java)).addApplicationExitInfo(info)
+    return crashRecord(timestamp)
+  }
+
+  @Test
+  @Config(manifest = Config.NONE, sdk = [30])
+  fun `default grant retries unavailable exit history and skips the query once the cursor is saved`() {
+    val withoutActivityManager = mockk<Context> {
+      every { getSharedPreferences(any(), any()) } answers { context.getSharedPreferences(firstArg(), secondArg()) }
+      every { packageManager } returns context.packageManager
+      every { packageName } returns context.packageName
+      every { getSystemService(ActivityManager::class.java) } returns null
+    }
+
+    ObserveConsent.load(withoutActivityManager)
+    assertFalse(ObserveConsent.isGranted)
+    assertTrue(savedOnDisk().isEmpty())
+
+    ObserveConsent.load(context)
+    assertTrue(ObserveConsent.isGranted)
+    assertEquals(mapOf("lastProcessedExitMillis" to "0"), savedOnDisk())
+
+    for (cursor in listOf(0L, 15_000L)) {
+      AppMetricsPreferences.setLastProcessedExitTimestampMillis(context, cursor)
+      ObserveConsent.load(withoutActivityManager)
+      assertTrue(ObserveConsent.isGranted)
+      assertEquals(cursor.toString(), savedOnDisk()["lastProcessedExitMillis"])
+    }
+    verify(exactly = 1) { withoutActivityManager.getSystemService(ActivityManager::class.java) }
+  }
+
+  @Test
+  fun `a failed startup cursor write preserves stored data and retries on the next launch`() {
+    val application = ApplicationProvider.getApplicationContext<Application>()
+    context.openOrCreateDatabase(MetricsDatabase.NAME, Context.MODE_PRIVATE, null).close()
+    settings().edit().putString("environment", "production").commit()
+
+    try {
+      withUnwritableSettings { AppMetricsApplicationLifecycleListeners().onCreate(application) }
+    } finally {
+      JvmCrashHandler.resetForTesting()
+    }
+
+    assertFalse(ObserveConsent.isGranted)
+    assertTrue(context.getDatabasePath(MetricsDatabase.NAME).exists())
+    settings().edit().putString("another-setting", "value").commit()
+    assertEquals(mapOf("environment" to "production", "another-setting" to "value"), savedOnDisk())
+
+    ObserveConsent.load(context)
+    assertTrue(ObserveConsent.isGranted)
+    assertEquals("0", savedOnDisk()["lastProcessedExitMillis"])
+  }
+
+  @Test
+  fun `a cursor commit that throws restores the previous settings`() {
+    val settings = settings()
+    val listener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+      if (key == "lastProcessedExitMillis" && prefs.contains(key)) {
+        throw IllegalStateException("commit listener failed")
+      }
+    }
+    settings.registerOnSharedPreferenceChangeListener(listener)
+    try {
+      ObserveConsent.load(context)
+    } finally {
+      settings.unregisterOnSharedPreferenceChangeListener(listener)
+    }
+
+    assertFalse(ObserveConsent.isGranted)
+    settings.edit().putString("environment", "production").commit()
+    assertEquals(mapOf("environment" to "production"), savedOnDisk())
   }
 
   @Test
@@ -345,9 +436,8 @@ class ObserveConsentTest {
 
     withUnwritableSettings { ObserveConsent.load(context) }
     assertFalse(ObserveConsent.isGranted)
-    // The cleanup of a launch without consent keeps the consent value and deletes the cursor.
-    deleteStoredData(context)
-    assertEquals(mapOf("observeConsent" to "granted-at-next-launch"), savedOnDisk())
+    settings().edit().putString("environment", "production").commit()
+    assertEquals("granted-at-next-launch", savedOnDisk()["observeConsent"])
 
     ObserveConsent.load(context)
     assertTrue(ObserveConsent.isGranted)

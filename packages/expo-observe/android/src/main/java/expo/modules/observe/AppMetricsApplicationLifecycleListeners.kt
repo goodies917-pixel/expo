@@ -22,7 +22,7 @@ internal class AppMetricsApplicationLifecycleListeners : ApplicationLifecycleLis
     // Set before the main session starts: the session reads these values when it builds its row.
     configureAppMetricsHost(application)
     ObserveConsent.load(application)
-    if (!ObserveConsent.isGranted) {
+    if (ObserveConsent.isDenied) {
       deleteStoredData(application)
     }
     ReactMarker.addListener { name, _, _ ->

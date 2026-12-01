@@ -20,16 +20,19 @@ import kotlin.concurrent.withLock
  * nothing and Observe sends nothing.
  */
 internal object ObserveConsent {
-  // Null until the application start hook calls `load`. Not granted while null, so nothing is
-  // collected if the hook never runs.
+  private enum class State { NOT_LOADED, GRANTED, DENIED, UNAVAILABLE }
+
   @Volatile
-  private var granted: Boolean? = null
+  private var state = State.NOT_LOADED
 
   val isGranted: Boolean
-    get() = granted == true
+    get() = state == State.GRANTED
+
+  val isDenied: Boolean
+    get() = state == State.DENIED
 
   internal val isLoaded: Boolean
-    get() = granted != null
+    get() = state != State.NOT_LOADED
 
   // After a revoke, a grant in the same process only saves the value.
   private var hasRevoked = false
@@ -37,24 +40,44 @@ internal object ObserveConsent {
   /** Reads the saved consent value, else the manifest value that the `expo-observe` config plugin writes. */
   @Synchronized
   fun load(context: Context) {
-    var savedConsent = AppMetricsPreferences.getObserveConsent(context)
-    if (savedConsent == GRANTED_AT_NEXT_LAUNCH) {
-      // Exit records from before this launch are from processes without consent, so the crash
-      // cursor skips them. Without that cursor, consent stays not granted until a later launch.
-      val isSaved = AppMetricsPreferences.saveObserveConsent(context, GRANTED, lastProcessedExitMillis = System.currentTimeMillis())
-      savedConsent = if (isSaved) {
-        GRANTED
+    hasRevoked = false
+    state = try {
+      loadState(context)
+    } catch (e: Exception) {
+      Log.w(TAG, "[AppMetrics] Could not initialize Observe consent. Collection will retry on the next launch.", e)
+      State.UNAVAILABLE
+    }
+  }
+
+  private fun loadState(context: Context): State {
+    val savedConsent = AppMetricsPreferences.getObserveConsent(context)
+    val deferredGrant = savedConsent == GRANTED_AT_NEXT_LAUNCH
+    if (!deferredGrant) {
+      val manifestConsent = if (savedConsent == null) {
+        readManifestConsent(context)
       } else {
-        NOT_GRANTED
+        null
+      }
+      if (!resolve(savedConsent, manifestConsent)) {
+        return State.DENIED
+      }
+      if (AppMetricsPreferences.hasLastProcessedExitTimestamp(context)) {
+        return State.GRANTED
       }
     }
-    granted = resolve(savedConsent, readManifestConsent(context))
-    hasRevoked = false
-    if (isGranted) {
-      // Consent from the manifest saves no crash cursor. Without one, no launch with consent has run, so
-      // the exit records from before this launch are from processes without consent.
-      AppMetricsPreferences.saveLastProcessedExitTimestampMillisIfMissing(context, System.currentTimeMillis())
+
+    // A deferred grant must also skip exits since the revoke, even if an older cursor survived.
+    val cutoff = readExitCutoff(ExitInfoProvider(ExitInfoProviderImpl(context)::readExitRecords))
+    val consent = if (deferredGrant) {
+      GRANTED
+    } else {
+      savedConsent
     }
+    if (!AppMetricsPreferences.saveObserveConsent(context, consent, lastProcessedExitMillis = cutoff)) {
+      Log.w(TAG, "[AppMetrics] Could not save the crash cursor. Collection will retry on the next launch.")
+      return State.UNAVAILABLE
+    }
+    return State.GRANTED
   }
 
   internal data class Update(val changed: Boolean, val isSaved: Boolean)
@@ -81,44 +104,43 @@ internal object ObserveConsent {
       else -> AppMetricsPreferences.saveObserveConsent(
         context,
         GRANTED,
-        lastProcessedExitMillis = readExitRecords(exitInfoProvider).maxOfOrNull { it.timestampMillis } ?: 0L
+        lastProcessedExitMillis = readExitCutoff(exitInfoProvider)
       )
     }
-    if (granted == isGranted || (granted && (hasRevoked || !isSaved))) {
+    val nextState = if (granted) {
+      State.GRANTED
+    } else {
+      State.DENIED
+    }
+    if (state == nextState || (granted && (hasRevoked || !isSaved))) {
       return Update(changed = false, isSaved = isSaved)
     }
     if (granted) {
       // Before the gate opens, so no reader sees the stored settings without them.
       ConsentGatedPreferences.saveUnsavedValues(context)
     }
-    this.granted = granted
+    state = nextState
     hasRevoked = hasRevoked || !granted
     return Update(changed = true, isSaved = isSaved)
   }
 
-  private fun readExitRecords(exitInfoProvider: ExitInfoProvider) =
+  private fun readExitCutoff(exitInfoProvider: ExitInfoProvider): Long =
     try {
-      exitInfoProvider.getExitRecords()
+      exitInfoProvider.getExitRecords().maxOfOrNull { it.timestampMillis } ?: 0L
     } catch (e: Exception) {
       throw ExitRecordsUnavailableException(e)
     }
 
-  // Null when the manifest has no value. An empty string, which is an unknown value, when the
-  // value is not a string or the manifest cannot be read.
-  private fun readManifestConsent(context: Context): String? =
-    try {
-      val metaData = context.packageManager
-        .getApplicationInfo(context.packageName, PackageManager.GET_META_DATA)
-        .metaData
-      if (metaData?.containsKey(CONSENT_META_DATA) == true) {
-        metaData.getString(CONSENT_META_DATA).orEmpty()
-      } else {
-        null
-      }
-    } catch (e: Exception) {
-      Log.w(TAG, "[AppMetrics] Failed to read the Observe consent from `AndroidManifest.xml`", e)
-      ""
+  private fun readManifestConsent(context: Context): String? {
+    val metaData = context.packageManager
+      .getApplicationInfo(context.packageName, PackageManager.GET_META_DATA)
+      .metaData
+    return if (metaData?.containsKey(CONSENT_META_DATA) == true) {
+      metaData.getString(CONSENT_META_DATA).orEmpty()
+    } else {
+      null
     }
+  }
 
   /** Consent from the saved value, else from the manifest `meta-data` value, granted when both are absent. */
   internal fun resolve(savedConsent: String?, consent: String?): Boolean {
